@@ -93,6 +93,23 @@ def main():
         check("Advanced section starts collapsed",
               win.locator('[data-role="advanced-section"]').get_attribute("open") is None)
 
+        # ---- warning when image alignment is switched off ----
+        notes = win.locator('[data-role="draft-notes"]')
+        toggle_align = ("() => { const i = document.querySelector('.winbox [data-field-key=\"dont_skip_align\"] "
+                        "input[type=checkbox]'); i.click(); return i.checked; }")
+        check("No alignment warning with the defaults", not notes.is_visible())
+        now_on = page.evaluate(toggle_align)
+        page.wait_for_function(
+            "() => { const n = document.querySelector('.winbox [data-role=\"draft-notes\"]');"
+            " return n && !n.hidden && n.textContent.includes('--skip_align'); }", timeout=5000)
+        check(f"Unticking 'Perform image alignment?' shows the warning at once (box now {now_on})",
+              "Perform image alignment" in notes.inner_text() and not now_on)
+        page.evaluate(toggle_align)
+        page.wait_for_function(
+            "() => { const n = document.querySelector('.winbox [data-role=\"draft-notes\"]'); return n && n.hidden; }",
+            timeout=5000)
+        check("Ticking it again clears the warning", not notes.is_visible())
+
         # every option RELION defines is reachable in the Inputs tab
         counts = page.evaluate(
             """async () => {

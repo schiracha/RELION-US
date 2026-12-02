@@ -1195,34 +1195,59 @@ async function openJobPopup(internalName, displayName, existingRun, opts = {}) {
     autoForm = JSON.stringify(collectValues());
     inheritedEdited = !!(isReopen && currentRun && currentRun.command_edited);
     const recomputeBtn = body.querySelector('[data-role="recompute-btn"]');
+    function draftRequestBody() {
+      return isReopen
+        // Reopened job (e.g. re-editing a FAILED run before hitting
+        // Overwrite): target THIS job's own existing output directory,
+        // not a fresh number -- otherwise Recompute silently drifts the
+        // command's --o onto job006 while the user meant to fix job005,
+        // and Overwrite ends up creating a new job next to it instead of
+        // overwriting it.
+        ? { field_values: collectValues(), overwrite_run_id: currentRun.run_id }
+        : { field_values: collectValues(), output_subdir: popupOutputSubdir };
+    }
+    // Options the draft deliberately left out for these settings (e.g. float16
+    // with MotionCor2/3), or settings known to go wrong (e.g. Class2D with
+    // image alignment off) -- said out loud rather than silently dropped.
+    function showDraftNotes(notes) {
+      const notesEl = body.querySelector('[data-role="draft-notes"]');
+      if (!notesEl) return;
+      notesEl.innerHTML = (notes || []).map((n) => `<div>⚠ ${escapeHtml(n)}</div>`).join("");
+      notesEl.hidden = !(notes && notes.length);
+    }
+    // Keeps the warnings current as the form changes, without touching the
+    // command box (which may have been edited by hand).
+    let notesTimer = null;
+    let notesSeq = 0;
+    function refreshDraftNotes() {
+      clearTimeout(notesTimer);
+      notesTimer = setTimeout(async () => {
+        if (!body.isConnected) return;
+        const seq = ++notesSeq;
+        try {
+          const resp = await api(`/api/jobs/${internalName}/draft`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(draftRequestBody()),
+          });
+          if (seq === notesSeq) showDraftNotes(resp.notes);
+        } catch (err) { /* the notes are advisory; Recompute reports real errors */ }
+      }, 300);
+    }
+    body.addEventListener("change", refreshDraftNotes);
+    refreshDraftNotes();
     async function recomputeDraft() {
   try {
     const resp = await api(`/api/jobs/${internalName}/draft`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(
-        isReopen
-          // Reopened job (e.g. re-editing a FAILED run before hitting
-          // Overwrite): target THIS job's own existing output directory,
-          // not a fresh number -- otherwise Recompute silently drifts the
-          // command's --o onto job006 while the user meant to fix job005,
-          // and Overwrite ends up creating a new job next to it instead of
-          // overwriting it.
-          ? { field_values: collectValues(), overwrite_run_id: currentRun.run_id }
-          : { field_values: collectValues(), output_subdir: popupOutputSubdir }
-      ),
+      body: JSON.stringify(draftRequestBody()),
     });
     commandBox.value = resp.draft_command;
     autoCommand = commandBox.value;
     autoForm = JSON.stringify(collectValues());
     inheritedEdited = false;
-    // Options the draft deliberately left out for these settings (e.g. float16
-    // with MotionCor2/3) -- said out loud rather than silently dropped.
-    const notesEl = body.querySelector('[data-role="draft-notes"]');
-    if (notesEl) {
-      notesEl.innerHTML = (resp.notes || []).map((n) => `<div>⚠ ${escapeHtml(n)}</div>`).join("");
-      notesEl.hidden = !(resp.notes && resp.notes.length);
-    }
+    showDraftNotes(resp.notes);
     if (resp.output_subdir) popupOutputSubdir = resp.output_subdir;
     if (resp.unmapped_fields && resp.unmapped_fields.length) {
       commandBox.title = "Not auto-mapped to a flag (add manually if needed): " +

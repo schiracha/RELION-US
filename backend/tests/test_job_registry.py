@@ -2703,3 +2703,12 @@ def test_draft_notes_explain_what_motioncor3_left_out():
     assert job_catalog.draft_notes("Motioncorr", {**MOTIONCOR3, "is_tomo": True}) == []
     assert job_catalog.draft_notes("Motioncorr", {"do_own_motioncor": True, "do_float16": True}) == []
     assert job_catalog.draft_notes("Ctffind", {}) == []
+
+
+def test_class2d_warns_only_when_image_alignment_is_off():
+    import job_catalog
+
+    off = job_catalog.draft_notes("Class2D", {"dont_skip_align": False})
+    assert len(off) == 1 and "--skip_align" in off[0] and "Perform image alignment" in off[0]
+    assert job_catalog.draft_notes("Class2D", {"dont_skip_align": True}) == []
+    assert job_catalog.draft_notes("Class2D", {}) == []  # untouched form: default is Yes

@@ -1743,6 +1743,20 @@ def _motioncorr_motioncor2_flags(field_values: dict) -> list:
     return tokens
 
 
+def _class2d_notes(field_values: dict) -> list:
+    """Warn when "Perform image alignment?" is off. RELION's help for it says
+    classification-only needs every particle's best orientation already in the
+    input STAR file; freshly extracted particles have none, and the classes then
+    can't separate (seen for real: class 1 trained, classes 2-20 all-zero)."""
+    if field_values.get("dont_skip_align", True):
+        return []
+    return [
+        "\"Perform image alignment?\" is off, so --skip_align is passed: particles are only "
+        "classified, never aligned. That only works when the input STAR already holds each "
+        "particle's best orientation. Freshly extracted particles don't, and the classes can "
+        "come out empty (all zeros) or identical. Turn it on unless the input was already aligned."]
+
+
 def _motioncorr_notes(field_values: dict) -> list:
     """What the MotionCor2/3 branch drops. RELION's GUI refuses both of
     these outright (getCommandsMotioncorrJob ~1583 and ~1652); the draft
@@ -2555,6 +2569,7 @@ DRAFT_OVERRIDES: dict[str, JobDraftOverride] = {
     ),
     "Class2D": JobDraftOverride(
         output_suffix="run",
+        draft_notes=_class2d_notes,
         # `else if (joboptions["do_grad"].getBoolean()) { ... command += "
         # --grad --class_inactivity_threshold 0.1 --grad_write_iter 10"; ...
         # }` (~3203-3211) -- do_grad/VDAM's own mode flags are a bare
