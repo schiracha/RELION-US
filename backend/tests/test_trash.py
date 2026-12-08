@@ -5,6 +5,7 @@ permanently_delete_trash, and JobRunManager.delete_run's new move-to-Trash
 behavior + restore_from_trash wrapper.
 """
 import asyncio
+import shutil
 import sys
 from pathlib import Path
 
@@ -565,3 +566,50 @@ def test_delete_run_refuses_a_running_job_before_ever_trashing_it(tmp_path):
         await manager.abort_run(run.run_id)
 
     asyncio.run(go())
+
+
+# ---------------------------------------------------------------------------
+# A job removed from disk behind this app's back (project wiped to start over)
+# ---------------------------------------------------------------------------
+
+
+def _finished_run(manager):
+    async def go():
+        run = await manager.start_subprocess_job("Import", "Import", "echo hello", subdir="Import/job001")
+        await run.task
+        return run
+
+    return asyncio.run(go())
+
+
+def test_wiped_project_started_again_does_not_list_the_old_jobs(tmp_path):
+    manager = JobRunManager(project_dir=tmp_path)
+    run = _finished_run(manager)
+
+    shutil.rmtree(run.cwd)
+    shutil.rmtree(tmp_path / project_manager.MARKER_DIRNAME)
+    project_manager.init_new_project(tmp_path)
+
+    assert manager.list_runs() == []
+    assert manager.prospective_subdir("Import") == "Import/job001"
+
+
+def test_job_still_in_history_stays_listed_when_its_folder_is_gone(tmp_path):
+    manager = JobRunManager(project_dir=tmp_path)
+    run = _finished_run(manager)
+
+    shutil.rmtree(run.cwd)
+
+    assert [r["run_id"] for r in manager.list_runs()] == [run.run_id]
+
+
+def test_delete_run_succeeds_when_the_job_folder_is_already_gone(tmp_path):
+    manager = JobRunManager(project_dir=tmp_path)
+    run = _finished_run(manager)
+    shutil.rmtree(run.cwd)
+
+    ok, reason = manager.delete_run(run.run_id, remove_files=True)
+
+    assert ok is True, reason
+    assert manager.list_runs() == []
+    assert not (tmp_path / "Trash").exists()

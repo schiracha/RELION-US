@@ -634,6 +634,17 @@ class JobRunManager:
         GUI at project B, it just isn't "in" B."""
         self.project_dir = project_dir
 
+    def _forget_wiped_runs(self, project_dir: Path) -> None:
+        """Drop finished in-memory runs that no longer exist on disk: neither
+        in the project's history nor as a job folder. That is a project wiped
+        (and perhaps started again) while this server kept running."""
+        target = str(project_dir)
+        recorded = {h.get("run_id") for h in project_manager.load_history(project_dir)}
+        for run_id, run in list(self.runs.items()):
+            if (run.project_dir == target and run.status in _TERMINAL_STATUSES
+                    and run_id not in recorded and not Path(run.cwd).exists()):
+                del self.runs[run_id]
+
     def list_runs(self, project_dir: Optional[Path] = None) -> list[dict]:
         """Runs for one project: persisted history (past sessions, summary
         only) merged with any still-tracked in-memory runs (current session,
@@ -642,6 +653,7 @@ class JobRunManager:
         target = str(project_dir if project_dir is not None else self.project_dir)
         own_entries: dict[str, dict] = {}
         own_job_numbers: set[int] = set()
+        self._forget_wiped_runs(Path(target))
         for entry in self._reconcile_orphaned_waiting(Path(target)):
             run_id = entry.get("run_id")
             if run_id:
@@ -1066,6 +1078,7 @@ class JobRunManager:
         directory that is already there.
         """
         target = str(project_dir)
+        self._forget_wiped_runs(project_dir)
         numbers = [
             entry.get("job_number", 0) for entry in project_manager.load_history(project_dir)
         ]
@@ -3055,7 +3068,10 @@ class JobRunManager:
         if status in (STATUS_RUNNING, STATUS_QUEUED):
             return False, "Cannot delete a job that is still running -- abort it first"
 
-        if remove_files and cwd and project_dir:
+        # A folder already removed outside this app leaves nothing to trash;
+        # the record still has to go.
+        remove_files = bool(remove_files and cwd and Path(cwd).exists())
+        if remove_files and project_dir:
             try:
                 trashed_dir = project_manager.move_to_trash(Path(project_dir), Path(cwd))
             except (ValueError, FileExistsError, OSError) as exc:
