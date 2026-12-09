@@ -1279,3 +1279,54 @@ def test_a_redrawn_bar_in_a_followed_log_is_sent_as_a_replacement(client, monkey
             assert ws.receive_json() == {"type": "stderr", "line": "INFO done"}
     finally:
         proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# A page showing one project must not change another (the server has a single
+# active project and falls back to its default one when it restarts)
+# ---------------------------------------------------------------------------
+
+
+def _project_header(path):
+    import urllib.parse
+    return {main.PROJECT_HEADER: urllib.parse.quote(str(path))}
+
+
+def test_a_change_from_a_page_showing_another_project_is_refused(client):
+    active = main.run_manager.project_dir
+
+    resp = client.post("/api/project/pipeline-sync", json={"enabled": True},
+                       headers=_project_header("/somewhere/else"))
+
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["code"] == "project_mismatch"
+    assert body["active_project"] == str(active)
+
+
+def test_a_job_start_from_a_page_showing_another_project_is_refused_and_runs_nothing(client):
+    resp = client.post("/api/runs", json={"internal_name": "Import", "command": "echo hi", "field_values": {}},
+                       headers=_project_header("/somewhere/else"))
+
+    assert resp.status_code == 409
+    assert main.run_manager.list_runs() == []
+
+
+def test_a_change_from_a_page_showing_the_active_project_goes_through(client):
+    resp = client.post("/api/project/pipeline-sync", json={"enabled": False},
+                       headers=_project_header(main.run_manager.project_dir))
+
+    assert resp.status_code != 409
+
+
+def test_calls_without_the_header_and_reads_are_never_refused(client):
+    assert client.get("/api/project", headers=_project_header("/somewhere/else")).status_code == 200
+    assert client.post("/api/project/pipeline-sync", json={"enabled": False}).status_code != 409
+
+
+def test_choosing_a_project_is_allowed_from_a_page_showing_another_one(client, tmp_path):
+    target = tmp_path / "other"
+    resp = client.post("/api/project/init", json={"path": str(target)},
+                       headers=_project_header("/somewhere/else"))
+
+    assert resp.status_code == 200 and resp.json()["ok"] is True

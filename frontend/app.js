@@ -10,10 +10,30 @@
 // jobs (see issue #74).
 
 
+// Every change this page makes names the project the page is showing; the
+// server refuses it when it is working in a different one (it has a single
+// active project and falls back to its default on restart), rather than
+// running a job somewhere the user is not looking. See project_guard in main.py.
+let shownProjectPath = null;
+
 async function api(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (shownProjectPath && method !== "GET") {
+    opts = { ...opts, headers: { ...(opts && opts.headers), "X-RELION-US-Project": encodeURIComponent(shownProjectPath) } };
+  }
   const res = await fetch(path, opts);
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
+    if (res.status === 409) {
+      let body = null;
+      try { body = JSON.parse(text); } catch (e) { /* not JSON */ }
+      if (body && body.code === "project_mismatch") {
+        shownProjectPath = body.active_project;
+        refreshProjectLabel();
+        refreshCommandCenter();
+        throw new Error(`${body.detail} The page now shows ${body.active_project}; check it and try again.`);
+      }
+    }
     throw new Error(`${res.status} ${res.statusText}: ${text}`);
   }
   return res.json();
@@ -4358,6 +4378,7 @@ async function refreshProjectLabel() {
   try {
     const proj = await api("/api/project");
     cachedProjectPath = proj.path;   // used by the file picker
+    shownProjectPath = proj.path;
     projectDirLabel.textContent = proj.path;
     projectDirLabel.title = proj.path;
     // Optional auto-switch: only act on an unambiguous hint ('tomo' or
@@ -7876,6 +7897,19 @@ function currentTheme() {
     setTheme(currentTheme() === "light" ? "dark" : "light");
   });
 })();
+
+// The server can move to another project while this page sits open (a restart
+// falls back to the default one, or another page switched it): re-read it
+// whenever the page is looked at again, and reload what it shows if it changed.
+window.addEventListener("focus", async () => {
+  try {
+    const proj = await api("/api/project");
+    if (proj.path !== shownProjectPath) {
+      await refreshProjectLabel();
+      refreshCommandCenter();
+    }
+  } catch (err) { /* offline: the next focus tries again */ }
+});
 
 refreshProjectLabel();
 refreshCommandCenter();

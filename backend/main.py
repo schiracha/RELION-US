@@ -149,6 +149,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import urllib.parse
 import tempfile
 import time
 import uuid
@@ -334,6 +335,36 @@ async def security_headers(request: Request, call_next):
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+# The server has ONE active project, shared by every page connected to it, and
+# it falls back to the default project whenever it restarts. A page that still
+# shows the old project would then start jobs somewhere else entirely (relative
+# paths such as `relion5_import/...` simply not found). Pages therefore say
+# which project they are showing with every change they make, and the server
+# refuses when that is not the project it is working in. Calls without the
+# header (scripts, curl) are unaffected, and so are the calls that choose or
+# browse for a project.
+PROJECT_HEADER = "x-relion-us-project"
+_PROJECT_GUARD_EXEMPT = ("/api/project/switch", "/api/project/init", "/api/project/create-folder",
+                         "/api/project/browse", "/api/project/recent", "/api/auth/")
+
+
+@app.middleware("http")
+async def project_guard(request: Request, call_next):
+    claimed = request.headers.get(PROJECT_HEADER)
+    path = request.url.path
+    if (claimed is not None and request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and path.startswith("/api/") and not path.startswith(_PROJECT_GUARD_EXEMPT)):
+        shown = urllib.parse.unquote(claimed)
+        active = str(run_manager.project_dir)
+        if shown != active:
+            return JSONResponse({
+                "detail": f"This page is showing project {shown}, but the server is working in "
+                          f"{active}. Nothing was changed.",
+                "code": "project_mismatch", "active_project": active,
+            }, status_code=409)
+    return await call_next(request)
 
 
 @app.middleware("http")
