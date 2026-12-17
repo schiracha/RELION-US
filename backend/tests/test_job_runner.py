@@ -1042,3 +1042,124 @@ def test_a_new_run_records_a_job_directory_input_at_start(tmp_path):
         return run
 
     assert asyncio.run(go()).detected_inputs == ["DeepETPickerPrepare/job001"]
+
+
+def _run_overwrite(tmp_path, second_command):
+    """First run leaves an optimiser.star in its job folder; the Overwrite then
+    runs `second_command` (which prints whether that file is still there)."""
+    project_manager.init_new_project(tmp_path)
+    manager = JobRunManager(tmp_path)
+
+    async def go():
+        sub = manager.prospective_subdir("Class3D")
+        first = await manager.start_subprocess_job(
+            "Class3D", "Class3D", f"touch {sub}/run_it001_optimiser.star", subdir=sub)
+        for _ in range(200):
+            await asyncio.sleep(0.02)
+            if first.status in (STATUS_COMPLETED, STATUS_FAILED):
+                break
+        second = await manager.start_subprocess_job(
+            "Class3D", "Class3D", second_command.replace("SUB", sub),
+            subdir=sub, overwrite_run_id=first.run_id)
+        for _ in range(200):
+            await asyncio.sleep(0.02)
+            if second.status in (STATUS_COMPLETED, STATUS_FAILED):
+                break
+        return sub, second
+
+    return asyncio.run(go())
+
+
+def test_overwrite_that_continues_from_its_own_folder_keeps_the_optimiser_file(tmp_path):
+    """Overwrite empties the job folder first -- which used to delete the very
+    _optimiser.star a `--continue` run was about to read."""
+    sub, second = _run_overwrite(
+        tmp_path, "echo --continue SUB/run_it001_optimiser.star >/dev/null; ls SUB")
+
+    assert second.status == STATUS_COMPLETED, second.stderr_lines
+    assert (tmp_path / sub / "run_it001_optimiser.star").exists()
+
+
+def test_overwrite_that_continues_from_another_job_still_starts_clean(tmp_path):
+    sub, second = _run_overwrite(
+        tmp_path, "echo --continue Class3D/job099/run_it001_optimiser.star >/dev/null; ls SUB")
+
+    assert second.status == STATUS_COMPLETED, second.stderr_lines
+    assert not (tmp_path / sub / "run_it001_optimiser.star").exists()
+
+
+def _overwrite_mode(monkeypatch, tmp_path, mode):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    if mode is not None:
+        project_manager.save_global_settings({"overwrite.old_job": mode})
+
+
+def test_overwrite_mode_defaults_to_erase_and_ignores_unknown_values(monkeypatch, tmp_path):
+    _overwrite_mode(monkeypatch, tmp_path, None)
+    assert project_manager.overwrite_old_job_mode() == "erase"
+    _overwrite_mode(monkeypatch, tmp_path, "trahs")
+    assert project_manager.overwrite_old_job_mode() == "erase"
+    _overwrite_mode(monkeypatch, tmp_path, "trash")
+    assert project_manager.overwrite_old_job_mode() == "trash"
+
+
+def test_overwrite_erases_the_old_output_by_default(monkeypatch, tmp_path):
+    _overwrite_mode(monkeypatch, tmp_path, None)
+    project = tmp_path / "proj"
+    project.mkdir()
+    sub, second = _run_overwrite(project, "ls SUB")
+
+    assert second.status == STATUS_COMPLETED, second.stderr_lines
+    assert not (project / sub / "run_it001_optimiser.star").exists()
+    assert not (project / "Trash").exists()
+
+
+def test_overwrite_in_trash_mode_moves_the_old_output_to_trash(monkeypatch, tmp_path):
+    _overwrite_mode(monkeypatch, tmp_path, "trash")
+    project = tmp_path / "proj"
+    project.mkdir()
+    sub, second = _run_overwrite(project, "ls SUB")
+
+    assert second.status == STATUS_COMPLETED, second.stderr_lines
+    assert not (project / sub / "run_it001_optimiser.star").exists()
+    trashed = project / "Trash" / sub
+    assert (trashed / "run_it001_optimiser.star").exists()
+    assert any("moved the previous output" in line for line in second.stdout_lines)
+    entries = project_manager.list_trash(project)
+    assert [e["trash_id"] for e in entries] == [sub]
+    # The Trash entry describes the OLD job (the first run's command), not the re-run.
+    assert "touch" in entries[0]["command"] and "ls " not in entries[0]["command"]
+    # The job's own bookkeeping is carried over to the fresh folder.
+    assert (project / sub / "job.star").exists() == (trashed / "job.star").exists()
+
+
+def test_overwrite_in_trash_mode_replaces_an_earlier_trashed_copy(monkeypatch, tmp_path):
+    _overwrite_mode(monkeypatch, tmp_path, "trash")
+    project = tmp_path / "proj"
+    project.mkdir()
+    sub = "Class3D/job001"
+    earlier = project / "Trash" / sub
+    earlier.mkdir(parents=True)
+    (earlier / "stale.txt").write_text("older overwrite")
+
+    _sub, second = _run_overwrite(project, "ls SUB")
+
+    assert second.status == STATUS_COMPLETED, second.stderr_lines
+    assert not (earlier / "stale.txt").exists()
+    assert (earlier / "run_it001_optimiser.star").exists()
+
+
+def test_overwrite_in_trash_mode_fails_without_erasing_when_the_move_fails(monkeypatch, tmp_path):
+    _overwrite_mode(monkeypatch, tmp_path, "trash")
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    def refuse(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(project_manager, "move_to_trash", refuse)
+    sub, second = _run_overwrite(project, "ls SUB")
+
+    assert second.status == STATUS_FAILED
+    assert (project / sub / "run_it001_optimiser.star").exists()
+    assert any("did not start" in line and "disk full" in line for line in second.stderr_lines)

@@ -684,6 +684,10 @@ GLOBAL_SETTINGS_DEFAULTS: dict[str, Any] = {
     "progress.refresh_interval_s": None,
     "progress.images_every_n_default": None,
     "project_browse.default_folder": None,
+    # What Overwrite does with the job's previous output: "erase" it (the
+    # default -- big jobs are slow to keep, and a rerun reproduces them) or
+    # move it to Trash first, as RELION itself does. See overwrite_old_job_mode.
+    "overwrite.old_job": "erase",
     # Prefill values for the job popup's "Submit to SLURM cluster" fields
     # (see job_runner.start_subprocess_job's slurm_options param) -- same
     # "None means no override, the field starts blank" convention as
@@ -717,6 +721,17 @@ def load_global_settings() -> dict[str, Any]:
     merged = dict(GLOBAL_SETTINGS_DEFAULTS)
     merged.update({k: v for k, v in data.items() if k in GLOBAL_SETTINGS_DEFAULTS})
     return merged
+
+
+OVERWRITE_ERASE, OVERWRITE_TRASH = "erase", "trash"
+
+
+def overwrite_old_job_mode() -> str:
+    """OVERWRITE_TRASH only when the user chose it; anything else (unset, a
+    hand-edited typo) is OVERWRITE_ERASE, so a bad value can never silently
+    switch Overwrite to the other behaviour."""
+    chosen = load_global_settings().get("overwrite.old_job")
+    return OVERWRITE_TRASH if chosen == OVERWRITE_TRASH else OVERWRITE_ERASE
 
 
 def save_global_settings(values: dict[str, Any]) -> dict[str, Any]:

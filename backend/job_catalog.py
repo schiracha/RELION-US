@@ -3399,6 +3399,40 @@ def draft_is_suppressed(internal_name: str, option_key: str) -> bool:
 DRAFT_OUTPUT_FLAG_DEFAULT = "--o"
 
 
+# A continuation run ("Continue from here": fn_cont). RELION builds a much
+# shorter command for it -- `--continue <optimiser.star> --o <dir>/run`, no
+# input, reference or sampling flags -- because everything else is read back
+# out of the optimiser file. The options below are the ones RELION's own
+# getCommands*Job() still reads when is_continue is true (the ones outside
+# its `if (!is_continue)` blocks, plus the always-run compute section);
+# every other field is left out of a continuation draft, exactly as RELION
+# leaves it out. Verified against src/pipeline_jobs.cpp: Class3D ~3828-4140,
+# Autorefine ~4315-4600.
+_CONTINUE_COMPUTE_KEYS = frozenset({
+    "do_combine_thru_disc", "do_parallel_discio", "do_preread_images", "scratch_dir",
+    "nr_pool", "do_pad1", "nr_threads", "use_gpu", "gpu_ids",
+})
+CONTINUE_KEYS: dict[str, frozenset] = {
+    "Class3D": _CONTINUE_COMPUTE_KEYS | {"nr_iter", "tau_fudge", "particle_diameter"},
+    "Autorefine": _CONTINUE_COMPUTE_KEYS | {
+        "do_blush", "auto_faster", "particle_diameter", "fn_mask", "do_solvent_fsc", "relax_sym"},
+}
+
+
+def draft_continue_from(internal_name: str, field_values: dict) -> Optional[str]:
+    """The optimiser.star this draft continues from, or None for an ordinary
+    (fresh) run -- None whenever the job type has no continuation support
+    here or "Continue from here" is empty."""
+    if internal_name not in CONTINUE_KEYS:
+        return None
+    return str(field_values.get("fn_cont") or "").strip() or None
+
+
+def draft_continue_keeps(internal_name: str, key: str) -> bool:
+    """True if a continuation run of this job type still uses option `key`."""
+    return key in CONTINUE_KEYS.get(internal_name, frozenset())
+
+
 def draft_output_flag(internal_name: str) -> str:
     """RELION's output-directory flag for this job type (`--o` for most,
     otherwise whatever JobDraftOverride.output_flag says)."""

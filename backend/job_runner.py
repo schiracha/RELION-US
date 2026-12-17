@@ -481,6 +481,9 @@ class JobRun:
     # previous attempt -- an old iteration the Progress tab would take for the
     # latest, a stale output -- survives into this one.
     clean_on_start: bool = field(default=False, repr=False, compare=False)
+    # The record of the run this Overwrite replaces, taken before it was
+    # replaced -- what the Trash entry describes when the old job is moved there.
+    overwritten_summary: Optional[dict] = field(default=None, repr=False, compare=False)
     # Set when Abort arrives before the subprocess handle exists (see
     # abort_run + _run_subprocess); the launcher honours it as soon as it
     # has a process to signal.
@@ -1149,6 +1152,7 @@ class JobRunManager:
             info = {
                 "status": run.status, "project_dir": run.project_dir, "cwd": run.cwd,
                 "job_number": run.job_number, "alias": run.alias, "note": run.note,
+                "summary": run.to_summary(),
             }
         else:
             entry = next(
@@ -1163,6 +1167,7 @@ class JobRunManager:
                 "status": entry.get("status"), "project_dir": entry.get("project_dir"),
                 "cwd": entry.get("cwd"), "job_number": entry.get("job_number", 0),
                 "alias": entry.get("alias", ""), "note": entry.get("note", ""),
+                "summary": dict(entry),
             }
         if info["status"] in (STATUS_RUNNING, STATUS_QUEUED) and not allow_running:
             raise ValueError("Cannot overwrite a job that is still running")
@@ -1440,7 +1445,9 @@ class JobRunManager:
         )
         run.rewrite_note = rewrite_note
         run.pipeline_sync_error = pipeline_sync_error
-        run.clean_on_start = overwrite_run_id is not None
+        run.clean_on_start = overwrite_run_id is not None and not self._continues_from_own_dir(command, cwd, project_dir)
+        if overwrite_run_id is not None:
+            run.overwritten_summary = target["summary"]
         run.command_edited = bool(command_edited)
         if wait_for:
             run.wait_for, run.wait_mode = wait_for, wait_mode
@@ -1510,7 +1517,8 @@ class JobRunManager:
         if run.wait_for and not await self._wait_for_dependencies(run):
             return
         if run.clean_on_start and not run.abort_requested:
-            await self._clean_for_overwrite(run)
+            if not await self._clean_for_overwrite(run):
+                return
         await work()
 
     # What an Overwrite leaves in the job directory: RELION's own bookkeeping
@@ -1518,25 +1526,102 @@ class JobRunManager:
     # Everything else -- outputs, iterations, logs, sub-folders -- goes.
     OVERWRITE_KEEP = ("job.star", "job_pipeline.star", "default_pipeline.star", "note.txt")
 
-    async def _clean_for_overwrite(self, run: JobRun) -> None:
-        summary = await asyncio.to_thread(self._clear_job_dir_for_overwrite, run)
+    async def _clean_for_overwrite(self, run: JobRun) -> bool:
+        """Get the job folder ready for an Overwrite, as the user's setting
+        says: erase the old output, or move it to Trash. True when the run may
+        go ahead; False when the old output could not be moved to Trash -- the
+        run is then failed with the reason, and nothing was erased, so the user
+        never loses what they asked to keep."""
+        trash = project_manager.overwrite_old_job_mode() == project_manager.OVERWRITE_TRASH
+        action = self._trash_job_dir_for_overwrite if trash else self._clear_job_dir_for_overwrite
+        try:
+            summary = await asyncio.to_thread(action, run)
+        except (OSError, ValueError) as exc:
+            await self._end_before_start(
+                run, STATUS_FAILED,
+                f"[RELION-US] Overwrite: could not move the old output to Trash ({exc}); "
+                f"it was left in place and the job did not start.")
+            return False
         if summary:
             run.stdout_lines.append(summary)
             await run.broadcast({"type": "stdout", "line": summary})
+        return True
 
-    def _clear_job_dir_for_overwrite(self, run: JobRun) -> str:
-        """Empty this run's job directory before an Overwrite starts, keeping
-        only OVERWRITE_KEEP. Strictly scoped: the directory must be a
-        <Category>/jobNNN folder directly inside this run's project, and
-        symbolic links are removed, never followed. Returns the line to show in
-        the job's output (empty if there was nothing to clear)."""
+    @staticmethod
+    def _continues_from_own_dir(command: str, job_dir: Path, project_dir: Path) -> bool:
+        """True if `command` is a RELION continuation (`--continue <file>`) of
+        a file inside `job_dir`. Overwrite empties the job folder before a run,
+        which would delete the very optimiser.star such a run reads back in;
+        continuing is the opposite of starting over, so nothing is cleared."""
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+        for i, token in enumerate(tokens[:-1]):
+            if token == "--continue":
+                source = Path(tokens[i + 1])
+                if not source.is_absolute():
+                    source = Path(project_dir) / source
+                try:
+                    Path(os.path.normpath(source)).relative_to(os.path.normpath(job_dir))
+                    return True
+                except ValueError:
+                    return False
+        return False
+
+    @staticmethod
+    def _overwrite_job_folder(run: JobRun) -> tuple[Optional[Path], str]:
+        """(path of the job folder relative to its project, "") when it is a
+        <Category>/jobNNN folder directly inside this run's project; otherwise
+        (None, why not). Overwrite only ever touches such a folder."""
         cwd, project = Path(run.cwd), Path(run.project_dir)
         try:
             rel = cwd.resolve().relative_to(project.resolve())
         except (ValueError, OSError):
-            return f"[RELION-US] Overwrite: {cwd} is outside the project, so it was NOT cleared."
+            return None, f"{cwd} is outside the project"
         if cwd.is_symlink() or len(rel.parts) != 2 or not re.fullmatch(r"job\d+", rel.parts[1]):
-            return f"[RELION-US] Overwrite: {rel} is not a <Category>/jobNNN folder, so it was NOT cleared."
+            return None, f"{rel} is not a <Category>/jobNNN folder"
+        return rel, ""
+
+    def _trash_job_dir_for_overwrite(self, run: JobRun) -> str:
+        """Move this run's previous output to Trash/<Category>/jobNNN -- the
+        same place, and the same record, as Delete -- and leave a fresh folder
+        holding only OVERWRITE_KEEP. Like RELION, an earlier trashed copy of the
+        same job number is replaced. Raises OSError/ValueError if the move
+        cannot be done, after putting the folder back as it was."""
+        rel, problem = self._overwrite_job_folder(run)
+        if rel is None:
+            return f"[RELION-US] Overwrite: {problem}, so it was NOT moved to Trash."
+        cwd, project = Path(run.cwd), Path(run.project_dir)
+        if not cwd.is_dir():
+            return ""
+        earlier = project / project_manager.TRASH_DIRNAME / rel
+        if earlier.is_symlink():
+            earlier.unlink()
+        elif earlier.exists():
+            shutil.rmtree(earlier)
+        trashed = project_manager.move_to_trash(project, cwd)
+        try:
+            project_manager.write_trash_sidecar(trashed, run.overwritten_summary or run.to_summary())
+            cwd.mkdir()
+            for name in self.OVERWRITE_KEEP:
+                if (trashed / name).is_file():
+                    shutil.copy2(trashed / name, cwd / name)
+        except OSError:
+            shutil.rmtree(cwd, ignore_errors=True)
+            shutil.move(str(trashed), str(cwd))
+            raise
+        return f"[RELION-US] Overwrite: moved the previous output of {rel}/ to Trash/{rel}/ before re-running."
+
+    def _clear_job_dir_for_overwrite(self, run: JobRun) -> str:
+        """Empty this run's job directory before an Overwrite starts, keeping
+        only OVERWRITE_KEEP. Strictly scoped (see _overwrite_job_folder), and
+        symbolic links are removed, never followed. Returns the line to show in
+        the job's output (empty if there was nothing to clear)."""
+        rel, problem = self._overwrite_job_folder(run)
+        if rel is None:
+            return f"[RELION-US] Overwrite: {problem}, so it was NOT cleared."
+        cwd = Path(run.cwd)
         files = folders = size = 0
         failed = []
         try:
@@ -1618,14 +1703,20 @@ class JobRunManager:
         reason in its Alerts tab."""
         wanted = ", ".join(self._dependency_label(d) for d in run.wait_for)
         outcome = ", ".join(f"{self._dependency_label(d)} {st or 'was deleted'}" for d, st in broken.items())
-        msg = (f"[RELION-US] Cancelled before starting: this job was set to run only after "
-               f"{wanted} succeeded, but {outcome}.")
+        await self._end_before_start(
+            run, STATUS_ABORTED,
+            f"[RELION-US] Cancelled before starting: this job was set to run only after "
+            f"{wanted} succeeded, but {outcome}.")
+
+    async def _end_before_start(self, run: JobRun, status: str, message: str) -> None:
+        """Finish a run that never got going: record `status`, put `message`
+        in its Alerts tab, and tell RELION's pipeline."""
         run.waiting = False
-        run.status = STATUS_ABORTED
+        run.status = status
         run.ended_at = time.time()
-        run.stderr_lines.append(msg)
+        run.stderr_lines.append(message)
         self._persist(run)
-        await run.broadcast({"type": "stderr", "line": msg})
+        await run.broadcast({"type": "stderr", "line": message})
         await run.broadcast({"type": "status", "status": run.status})
         if run.pipeline_registered:
             await self._finish_pipeline_registration(run, Path(run.cwd))
@@ -2475,6 +2566,8 @@ class JobRunManager:
             pipeline_registered=bool(registered),
         )
         run.clean_on_start = overwrite_run_id is not None
+        if overwrite_run_id is not None:
+            run.overwritten_summary = target["summary"]
         self.runs[run_id] = run
         self._persist(run)
         run.task = asyncio.create_task(
@@ -2493,8 +2586,8 @@ class JobRunManager:
         # Off the event loop: this may wait on the pipeline lock -- see
         # _mark_pipeline_running's own docstring.
         await asyncio.to_thread(self._mark_pipeline_running, run)
-        if run.clean_on_start:
-            await self._clean_for_overwrite(run)
+        if run.clean_on_start and not await self._clean_for_overwrite(run):
+            return
         if run.pipeline_sync_error:
             run.stderr_lines.append(run.pipeline_sync_error)
             await run.broadcast({"type": "stderr", "line": run.pipeline_sync_error})

@@ -2712,3 +2712,49 @@ def test_class2d_warns_only_when_image_alignment_is_off():
     assert len(off) == 1 and "--skip_align" in off[0] and "Perform image alignment" in off[0]
     assert job_catalog.draft_notes("Class2D", {"dont_skip_align": True}) == []
     assert job_catalog.draft_notes("Class2D", {}) == []  # untouched form: default is Yes
+
+
+def _class3d_defaults():
+    return {o["key"]: job_registry._field_default_value(o) for o in job_registry.raw_job("Class3D")["options"]}
+
+
+def test_class3d_continue_from_builds_relions_short_continuation_command():
+    """RELION's continuation of a Class3D job is `--continue <optimiser.star>
+    --o <dir>/run` plus only the options it still reads (the compute section,
+    --iter, --tau2_fudge, --particle_diameter, threads/GPU) -- never the input,
+    reference, sampling or symmetry flags a fresh run carries."""
+    raw = job_registry.raw_job("Class3D")
+    values = {**_class3d_defaults(), "in_particles": "Extract/job001/particles.star",
+              "fn_ref": "ref.mrc", "nr_iter": 40,
+              "fn_cont": "Class3D/job002/run_it025_optimiser.star"}
+
+    cmd, _ = job_registry._build_draft_command(raw, values, "Class3D", "Class3D/job002")
+
+    assert "--continue Class3D/job002/run_it025_optimiser.star --o Class3D/job002/run" in cmd
+    assert "--iter 40" in cmd and "--tau2_fudge" in cmd and "--particle_diameter" in cmd
+    assert "--pool" in cmd and "--j " in cmd
+    for fresh_only in ("--i ", "--ref", "--K ", "--sym", "--ctf", "--flatten_solvent", "--healpix_order",
+                       "--firstiter_cc", "--norm", "--ios"):
+        assert fresh_only not in cmd, fresh_only
+
+
+def test_class3d_without_continue_from_is_unchanged():
+    raw = job_registry.raw_job("Class3D")
+    values = {**_class3d_defaults(), "in_particles": "Extract/job001/particles.star", "fn_ref": "ref.mrc"}
+
+    cmd, _ = job_registry._build_draft_command(raw, values, "Class3D", "Class3D/job002")
+
+    assert "--continue" not in cmd
+    assert "--K " in cmd and "--ref ref.mrc" in cmd
+
+
+def test_autorefine_continue_from_drops_the_fresh_only_literals():
+    raw = job_registry.raw_job("Autorefine")
+    values = {o["key"]: job_registry._field_default_value(o) for o in raw["options"]}
+    values.update({"fn_cont": "Refine3D/job005/run_it012_optimiser.star", "fn_img": "p.star"})
+
+    cmd, _ = job_registry._build_draft_command(raw, values, "Autorefine", "Refine3D/job005")
+
+    assert "--continue Refine3D/job005/run_it012_optimiser.star --o Refine3D/job005/run" in cmd
+    assert "--auto_refine" not in cmd and "--split_random_halves" not in cmd
+    assert "--particle_diameter" in cmd and "--ref " not in cmd

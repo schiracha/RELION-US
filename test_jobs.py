@@ -354,6 +354,8 @@ with sync_playwright() as p:
         page.locator(".mini-dialog-actions button.danger")
     )
     check("Overwrite confirm dialog appeared", ow_confirm.count() >= 1)
+    check("Default Overwrite confirm says the old output is DELETED",
+          "DELETES" in page.locator(".mini-dialog").first.inner_text())
     if ow_confirm.count():
         ow_confirm.first.click()
     page.wait_for_selector('[data-role="status-line"]:has-text("completed")', timeout=10000)
@@ -397,6 +399,31 @@ with sync_playwright() as p:
           "completed" in win6.locator('[data-role="status-line"]').inner_text().lower())
     check("Command Center still shows 2 rows (blocked overwrite started no new run)",
           page.locator("#ccTableBody tr").count() == 2)
+
+    # ---- Settings: "Move it to Trash first" changes what Overwrite does
+    # (default erase is covered above). Uses the app's own Settings API, then
+    # resets it so later sections see the default again.
+    def set_overwrite_mode(mode):
+        page.evaluate(
+            """async (mode) => {
+                await fetch("/api/settings", {method: "PUT", headers: {"Content-Type": "application/json"},
+                  body: JSON.stringify({values: {"overwrite.old_job": mode}})});
+                window.invalidateGlobalSettingsCache();
+            }""", mode)
+
+    set_overwrite_mode("trash")
+    win6.locator(".command-box").fill(f"echo second-pass > {_sub}/second_out.txt")
+    win6.locator('[data-action="overwrite"]').click()
+    page.wait_for_timeout(300)
+    trash_text = page.locator(".mini-dialog").first.inner_text()
+    check("Trash-mode Overwrite confirm says the old output goes to Trash",
+          "to Trash" in trash_text and "DELETES" not in trash_text)
+    page.locator('.mini-dialog-actions [data-role="confirm"]').first.click()
+    page.wait_for_selector('[data-role="status-line"]:has-text("completed")', timeout=10000)
+    page.wait_for_timeout(500)
+    trashed = page.evaluate("async () => (await (await fetch('/api/trash')).json()).trash.map(e => e.trash_id)")
+    check(f"Trash-mode Overwrite put the old job in Trash ({trashed})", trashed == [_sub])
+    set_overwrite_mode("erase")
 
     win6.locator('[data-action="close"]').click()
     page.wait_for_timeout(300)

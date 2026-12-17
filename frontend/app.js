@@ -1827,11 +1827,18 @@ async function openJobPopup(internalName, displayName, existingRun, opts = {}) {
   overwriteBtn.addEventListener("click", async () => {
     if (!currentRun) return;
     const cmdToRun = commandBox ? commandBox.value : "";
+    // What happens to the old output is a Settings choice (read now, so a
+    // change made since this popup opened is honoured).
+    const toTrash = (await ensureGlobalSettings())["overwrite.old_job"] === "trash";
+    const oldOutput = toTrash
+      ? `This first moves everything in its output directory (${currentRun.cwd}) to Trash/ — restorable from the Trash window `
+        + `once this job is deleted, or use "Clone as new job" there — and replaces any earlier trashed copy of this job number. It then re-runs into a fresh folder:`
+      : `This first DELETES everything in its output directory (${currentRun.cwd}) `
+        + `— results, iterations, logs, sub-folders — except job.star, note.txt and the pipeline files, then re-runs into it:`;
     const ok = await confirmDialog(
-      `Overwrite "${currentRun.job_name}"? This first DELETES everything in its output directory (${currentRun.cwd}) `
-      + `— results, iterations, logs, sub-folders — except job.star, note.txt and the pipeline files, then re-runs into it:\n\n`
+      `Overwrite "${currentRun.job_name}"? ${oldOutput}\n\n`
       + `${cmdToRun || "(custom job — reruns with the current field values)"}`,
-      { confirmLabel: "Run (overwrite)", danger: true }
+      { confirmLabel: "Run (overwrite)", danger: !toTrash }
     );
     if (!ok) return;
     try {
@@ -4737,6 +4744,15 @@ async function openSettingsPopup() {
       <label>Progress tab refresh (seconds) <input type="number" min="1" data-key="progress.refresh_interval_s"></label>
       <label>Images every N iterations (default) <input type="number" min="1" data-key="progress.images_every_n_default"></label>
       <label>Default project-browse folder <input type="text" placeholder="/path/to/start/from" data-key="project_browse.default_folder"></label>
+      <label>When Overwrite re-runs a job
+        <select data-key="overwrite.old_job">
+          <option value="erase">Erase the old output</option>
+          <option value="trash">Move it to Trash first</option>
+        </select>
+      </label>
+      <p class="settings-hint">Erasing frees disk space straight away and a re-run
+        reproduces most results. Trash keeps the old job recoverable (as RELION
+        does) until you empty it.</p>
     </section>
     <div class="settings-actions">
       <button class="btn" data-role="cancel">Cancel</button>

@@ -51,6 +51,8 @@ from job_catalog import (
     TOMO_VARIANT_OF,
     boolean_select_labels,
     draft_commands_before,
+    draft_continue_from,
+    draft_continue_keeps,
     draft_extra_flags,
     draft_extra_output_args,
     draft_flag_condition_for,
@@ -590,6 +592,12 @@ def _build_draft_command(
     # immediately after the program name, ahead of the output flag and
     # every other flag -- see job_catalog.JobDraftOverride.program_extra.
     parts.extend(draft_program_extra(base_name, field_values, output_subdir))
+    # "Continue from here": RELION puts `--continue <optimiser.star>` ahead of
+    # the output flag and then leaves out everything the optimiser file
+    # already holds (see job_catalog.CONTINUE_KEYS).
+    continue_from = draft_continue_from(base_name, field_values)
+    if continue_from:
+        parts.extend(["--continue", shlex.quote(continue_from)])
     # RELION-style output directory (project-root-relative), inserted right
     # after the program name — mirrors how getCommands*Job() appends it.
     # Skipped for a job branch that takes no --o at all (see
@@ -624,6 +632,9 @@ def _build_draft_command(
             continue
         # Handled outside this loop, exactly as RELION handles them.
         if key in ("nr_mpi", "other_args"):
+            continue
+        # A continuation run only carries the options RELION still reads then.
+        if continue_from and not draft_continue_keeps(base_name, key):
             continue
         # A verified per-job flag override wins and is always emitted; only
         # fall back to the generic `--<key>` rule when no override exists.
@@ -795,7 +806,10 @@ def _build_draft_command(
     # --bg_radius, computed from bg_diameter/extract_size and (when
     # do_rescale is on) rescale together. See
     # job_catalog.JobDraftOverride.extra_flags.
-    parts.extend(draft_extra_flags(base_name, field_values, output_subdir))
+    # (All of them sit inside RELION's `if (!is_continue)` blocks for the jobs
+    # that support continuing, so a continuation draft has none.)
+    if not continue_from:
+        parts.extend(draft_extra_flags(base_name, field_values, output_subdir))
 
     # The Advanced section's checked options, just ahead of other_args so a
     # hand-typed argument still gets the last word.
